@@ -1,0 +1,23 @@
+name: Probe timeout effect
+
+on:
+  workflow_dispatch:
+
+jobs:
+  t5:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - run: echo t5 ok
+
+  t360:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - run: echo t360 ok
+
+  t30:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - run: echo t30 ok
