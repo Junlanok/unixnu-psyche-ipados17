@@ -1,0 +1,29 @@
+name: Probe other macOS runner labels
+
+on:
+  workflow_dispatch:
+
+jobs:
+  m15:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - run: echo m15 ok && sw_vers
+
+  m15-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - run: echo m15-intel ok && sw_vers
+
+  m26-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    steps:
+      - run: echo m26-intel ok && sw_vers
+
+  xcode27:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - run: echo xcode27 ok && sw_vers
