@@ -1,0 +1,23 @@
+name: Probe macOS runner availability
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "ubuntu runner ok"
+
+  macos-26:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - run: echo "macos-26 runner ok" && sw_vers
+
+  macos-latest:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "macos-latest runner ok" && sw_vers
