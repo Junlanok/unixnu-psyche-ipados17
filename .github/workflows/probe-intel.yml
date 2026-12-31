@@ -1,0 +1,21 @@
+name: Probe macos-26-intel capability
+
+on:
+  workflow_dispatch:
+
+jobs:
+  intel-info:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: info
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu hw.memsize
+          df -h /
+          ls -d /Applications/Xcode*.app
+          for x in /Applications/Xcode*.app; do echo "== $x"; "$x/Contents/Developer/usr/bin/xcodebuild" -version 2>&1 | head -3; done
+          xcrun --sdk iphoneos --show-sdk-version 2>&1 || true
+          which brew python3 rustup 2>&1 || true
+          python3 --version
