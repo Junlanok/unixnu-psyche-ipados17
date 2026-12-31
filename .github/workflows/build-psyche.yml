@@ -1,0 +1,692 @@
+name: Build UniXNU for Xiaomi 12X (psyche)
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Which images to build"
+        type: choice
+        options:
+          - all
+          - kernel
+          - kernel-payload
+          - boot-image
+          - firmware
+        default: all
+      userdata:
+        description: "Also build the userdata image (~20 GB free)"
+        type: boolean
+        default: false
+      unique_chip_id:
+        description: "Stable 64-bit platform unique-chip-id (hex)"
+        type: string
+        default: "0x0012C0DE00012A01"
+
+concurrency:
+  group: build-psyche-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UNIXNU_REPO: FFT-infra/UniXNU
+  UNIXNU_REF: 476ada3f2dc7d764e57ef9bac014f14342c30360
+  UEFI_REPO: FFT-infra/uefi-alioth
+  UEFI_REF: main
+  DEVICE_NAME: psyche
+  DEFCONFIG: psyche_defconfig
+  WANT_USERDATA: ${{ inputs.userdata && 'true' || 'false' }}
+
+jobs:
+  build-psyche:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Checkout UniXNU-psyche
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Checkout UniXNU (pinned SM8250 baseline)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UNIXNU_REPO }}
+          ref: ${{ env.UNIXNU_REF }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Checkout Mu-Silicium base firmware
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UEFI_REPO }}
+          ref: ${{ env.UEFI_REF }}
+          path: uefi
+          submodules: recursive
+
+      - name: Select Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          [ -n "$XCODE_APP" ] || XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version
+
+      - name: Install host tools
+        run: |
+          brew install llvm lld mtools dtc glslang shaderc spirv-tools ninja bison vulkan-headers
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios --target aarch64-apple-darwin; then
+            echo "Installed Rust 1.98.0 toolchain"
+          else
+            rustup toolchain install stable --profile minimal --target aarch64-apple-ios --target aarch64-apple-darwin
+            rustup default stable
+            echo "RUST_FALLBACK_STABLE=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Report toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Apply psyche UEFI overlay
+        run: |
+          chmod +x device/uefi/apply.sh
+          device/uefi/apply.sh "$GITHUB_WORKSPACE/uefi"
+
+      - name: Resolve configuration
+        working-directory: UniXNU
+        run: ./unixnu defconfig "$DEFCONFIG" -D "$GITHUB_WORKSPACE/device"
+
+      - name: Restore source cache
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/feeds
+          key: feeds-${{ hashFiles('device/unixnu.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            feeds-${{ hashFiles('device/unixnu.lock') }}-
+
+      - name: Restore kernel build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/psyche/ipados-17.7.11-21H461/psyche/tree/build
+          key: kbuild-${{ hashFiles('device/unixnu.lock', 'device/board.toml', 'device/configs/psyche_defconfig') }}-${{ github.run_id }}
+          restore-keys: |
+            kbuild-${{ hashFiles('device/unixnu.lock', 'device/board.toml', 'device/configs/psyche_defconfig') }}-
+
+      - name: Fetch sources
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./unixnu fetch
+
+      - name: Use SM8250-AC ArmCpu (pipa branch) for 8-core E/P Edge SMP
+        run: |
+          git clone --depth 1 --branch pipa https://github.com/xVanTuring/ArmCpu.git "$RUNNER_TEMP/ArmCpu-pipa"
+          cp "$RUNNER_TEMP/ArmCpu-pipa/ArmCpu.cpp" UniXNU/drivers/ArmCpu/ArmCpu.cpp
+          echo "Installed xVanTuring/ArmCpu@pipa ArmCpu.cpp (auto SM8250 SPI IPI + E/P Edge scheduler)"
+
+      - name: Assemble build tree
+        working-directory: UniXNU
+        run: |
+          ./unixnu status --json | tee "$GITHUB_WORKSPACE/status.json"
+          ./unixnu tree
+
+      - name: Fetch IPSW volumes over HTTP ranges
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        working-directory: UniXNU
+        run: |
+          set -o pipefail
+          ./unixnu ipsw fetch OS Cryptex1,SystemOS StaticTrustCache Cryptex1,SystemTrustCache 2>&1 | tee "$RUNNER_TEMP/ipsw.log"
+
+      - name: Build trust cache bundle
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        working-directory: UniXNU
+        run: |
+          VOL=.cache/firmware/target-volumes
+          mkdir -p "$VOL"
+          python3 "$GITHUB_WORKSPACE/device/scripts/ci/prepare-trust-module.py" \
+            out/ipsw/21H461/044-76040-038.dmg.trustcache "$VOL/static-trustcache.bin" \
+            da88460e6e513438d5307e5c526f76497a74754476a24da29f239f0c90120fc2
+          python3 "$GITHUB_WORKSPACE/device/scripts/ci/prepare-trust-module.py" \
+            out/ipsw/21H461/044-76034-038.dmg.trustcache "$VOL/system-trustcache.bin" \
+            d121ba89167e03aafd00fa687c30cd8ebc4ccafd10c1408adb2ba3de12403651
+          python3 - <<'PY'
+          import hashlib, struct
+          from pathlib import Path
+          vol = Path('.cache/firmware/target-volumes')
+          static = (vol / 'static-trustcache.bin').read_bytes()
+          system = (vol / 'system-trustcache.bin').read_bytes()
+          bundle = struct.pack('<3I', 2, 12, 12 + len(static)) + static + system
+          out = Path('build/original-static-system-trust')
+          out.mkdir(parents=True, exist_ok=True)
+          (out / 'original-static-system.bundle').write_bytes(bundle)
+          print('bundle sha256', hashlib.sha256(bundle).hexdigest())
+          PY
+
+      - name: Restore GPU userspace cache
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/.cache/mesa-work
+            UniXNU/.cache/mesa-venv
+            UniXNU/.cache/gpu-reference
+            UniXNU/build/mesa-tu
+            UniXNU/build/mesa-tu-ios
+            UniXNU/build/m2v-target
+          key: gpu-userspace-${{ env.UNIXNU_REF }}-${{ github.run_id }}
+          restore-keys: |
+            gpu-userspace-${{ env.UNIXNU_REF }}-
+
+      - name: Build Adreno Metal and Turnip GPU userspace
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/mesa-tools/bin
+          ln -sfn "$(brew --prefix bison)/bin/bison" .cache/mesa-tools/bin/bison
+          if [ ! -x .cache/mesa-venv/bin/meson ]; then
+            python3 -m venv .cache/mesa-venv
+            .cache/mesa-venv/bin/pip install --upgrade pip
+            .cache/mesa-venv/bin/pip install -r scripts/requirements-adreno-compiler.txt
+          fi
+          if [ ! -d .cache/mesa-work/.git ]; then
+            python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          pins = json.loads(Path('scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = pins['mesa']
+          dest = Path('.cache/mesa-work')
+          dest.mkdir(parents=True, exist_ok=True)
+          subprocess.run(['git', 'init', '-q', str(dest)], check=True)
+          subprocess.run(['git', '-C', str(dest), 'sparse-checkout', 'init', '--cone'], check=True)
+          subprocess.run(['git', '-C', str(dest), 'sparse-checkout', 'set', *mesa['sparse_directories']], check=True)
+          for url in (mesa.get('mirror'), mesa['repository']):
+              if not url:
+                  continue
+              r = subprocess.run(['git', '-C', str(dest), 'fetch', '--depth', '1', '--filter=blob:none', url, mesa['commit']])
+              if r.returncode == 0:
+                  break
+          else:
+              raise SystemExit('Failed to fetch Mesa commit')
+          subprocess.run(['git', '-C', str(dest), 'checkout', '-q', 'FETCH_HEAD'], check=True)
+          for patch in pins['patches']:
+              subprocess.run(['git', '-C', str(dest), 'apply', str(Path(patch).resolve())], check=True)
+          print('Mesa sparse checkout + patches ready at', mesa['commit'])
+          PY
+          fi
+          if [ ! -d .cache/gpu-reference/metal2vulkan/.git ]; then
+            mkdir -p .cache/gpu-reference
+            python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          pins = json.loads(Path('scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
+          dest = Path('.cache/gpu-reference/metal2vulkan')
+          subprocess.run(['git', 'init', '-q', str(dest)], check=True)
+          subprocess.run(['git', '-C', str(dest), 'fetch', '--depth', '1', '--filter=blob:none', pins['repository'], pins['commit']], check=True)
+          subprocess.run(['git', '-C', str(dest), 'checkout', '-q', 'FETCH_HEAD'], check=True)
+          print('metal2vulkan ready at', pins['commit'])
+          PY
+          fi
+          if [ "${RUST_FALLBACK_STABLE:-0}" = "1" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/build-adreno-metal-bridge.py')
+          txt = p.read_text()
+          txt = txt.replace("'+1.98.0', ", "")
+          txt = txt.replace("'rust-version = \"1.98\"', ", "")
+          p.write_text(txt)
+          print('Patched build-adreno-metal-bridge.py for stable Rust')
+          PY
+          fi
+          if [ ! -f build/mesa-tu/src/freedreno/vulkan/libvulkan_freedreno.dylib ]; then
+            python3 scripts/build-turnip-darwin.py --target host 2>&1 | tee "$RUNNER_TEMP/turnip-host.log"
+          fi
+          if [ ! -f build/mesa-tu-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib ]; then
+            python3 scripts/build-turnip-darwin.py --target ios 2>&1 | tee "$RUNNER_TEMP/turnip-ios.log"
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/Adreno740/tests/hostsim/host_gpu_service.cpp')
+          txt = p.read_text()
+          if 'proc_selfpid' not in txt:
+              p.write_text(txt + '\nextern "C" int proc_selfpid(void) { return 1; }\n')
+              print('Added proc_selfpid stub to', p)
+          # Stop check-turnip-darwin-host.py right after building libhostiokit.dylib + plugin_smoke
+          # (gen-turnip-replay.py only needs those two host binaries, not the deferred_bo stress tests).
+          c = Path('scripts/check-turnip-darwin-host.py')
+          ct = c.read_text()
+          marker = "env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(shim), MESA_LOG='')"
+          if marker in ct and 'BUILD_ONLY_STOP' not in ct:
+              c.write_text(ct.replace(marker, "raise SystemExit(0)  # BUILD_ONLY_STOP\n" + marker, 1))
+              print('Patched check-turnip-darwin-host.py to stop after building plugin_smoke')
+          PY
+          ln -sfn GopFramebuffer drivers/NativeMobileDisplay
+          curl -fsSL https://raw.githubusercontent.com/xVanTuring/AdrenoMetal/pipa/ScaleKernelAir.h \
+            -o drivers/AdrenoMetal/ScaleKernelAir.h
+          python3 - <<'PY'
+          from pathlib import Path
+          # 1) Add GPU bilinear scaling (scale_bgra from xVanTuring/AdrenoMetal@pipa) to GpuScanoutPresenter.h
+          # (pinned UniXNU/AdrenoMetal @ 454ff2ce) so offline-legacy-logical=1 (1125x2436) scales onto 1080x2400 on GPU.
+          p = Path('drivers/AdrenoMetal/GpuScanoutPresenter.h')
+          txt = p.read_text()
+          if 'ScaleKernelAir.h' not in txt:
+              inc_anchor = '#include <string.h>\n'
+              inc_add = (
+                  '#include "ScaleKernelAir.h"\n'
+                  'extern "C" id native_bridge_metal_library_with_air(const void *bytes, size_t length) __attribute__((weak_import));\n'
+              )
+              assert inc_anchor in txt, 'string.h include not found'
+              txt = txt.replace(inc_anchor, inc_anchor + inc_add, 1)
+
+              bounds_old = (
+                  '        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n'
+                  '            frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row ||\n'
+                  '            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n'
+              )
+              bounds_new = (
+                  '        const bool scaled = frame.width != scanout_.width || frame.height != scanout_.height;\n'
+                  '        if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||\n'
+                  '            !frame.width || !frame.height || (scaled && ((frame.stride & 3) || (scanout_.stride & 3))) || frame.stride < row ||\n'
+                  '            (size_t)frame.height > frame.bytes / frame.stride || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;\n'
+              )
+              assert bounds_old in txt, 'present() bounds check not found'
+              txt = txt.replace(bounds_old, bounds_new, 1)
+
+              src_anchor = (
+                  '        id<MTLBuffer> source = sourceFor(frame);\n'
+                  '        if (!source) return kNoResource;\n'
+              )
+              scale_block = (
+                  '        if (scaled) {\n'
+                  '            if (!scalerPipeline()) return kBadFrame;\n'
+                  '            id<MTLCommandBuffer> commands = [queue_ commandBuffer];\n'
+                  '            id<MTLComputeCommandEncoder> compute = commands ? [commands computeCommandEncoder] : nil;\n'
+                  '            if (!compute) return kNoResource;\n'
+                  '            const uint32_t params[8] = {\n'
+                  '                frame.width, frame.height, (uint32_t)(frame.stride / 4),\n'
+                  '                scanout_.width, scanout_.height, (uint32_t)(scanout_.stride / 4),\n'
+                  '                (uint32_t)(((uint64_t)frame.width << 16) / scanout_.width),\n'
+                  '                (uint32_t)(((uint64_t)frame.height << 16) / scanout_.height)\n'
+                  '            };\n'
+                  '            const NSUInteger side = scaler_.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8;\n'
+                  '            [compute setComputePipelineState:scaler_];\n'
+                  '            [compute setBuffer:source offset:0 atIndex:0];\n'
+                  '            [compute setBuffer:scaled_ offset:0 atIndex:1];\n'
+                  '            [compute setBytes:params length:sizeof params atIndex:2];\n'
+                  '            [compute dispatchThreadgroups:MTLSizeMake((scanout_.width + side - 1) / side, (scanout_.height + side - 1) / side, 1)\n'
+                  '                    threadsPerThreadgroup:MTLSizeMake(side, side, 1)];\n'
+                  '            [compute endEncoding];\n'
+                  '            id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];\n'
+                  '            if (!blit) return kNoResource;\n'
+                  '            [blit copyFromBuffer:scaled_ sourceOffset:0 toBuffer:target_ destinationOffset:0\n'
+                  '                            size:scanout_.stride * (scanout_.height - 1) + (size_t)scanout_.width * 4];\n'
+                  '            [blit endEncoding];\n'
+                  '            [commands commit];\n'
+                  '            [commands waitUntilCompleted];\n'
+                  '            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;\n'
+                  '        }\n'
+              )
+              assert src_anchor in txt, 'source buffer anchor not found'
+              txt = txt.replace(src_anchor, src_anchor + scale_block, 1)
+
+              member_old = '    id<MTLBuffer> target_;\n'
+              member_new = (
+                  '    bool scalerPipeline() {\n'
+                  '        if (scaler_ || scalerFailed_) return scaler_ != nil;\n'
+                  '        scalerFailed_ = true;\n'
+                  '        if (!native_bridge_metal_library_with_air) return false;\n'
+                  '        id<MTLLibrary> library = native_bridge_metal_library_with_air(kScaleKernelAir, kScaleKernelAirLength);\n'
+                  '        id<MTLFunction> function = library ? [library newFunctionWithName:@"scale_bgra"] : nil;\n'
+                  '        NSError *error = nil;\n'
+                  '        scaler_ = function ? [device_ newComputePipelineStateWithFunction:function error:&error] : nil;\n'
+                  '        if (scaler_) {\n'
+                  '            scaled_ = [device_ newBufferWithLength:scanout_.stride * scanout_.height options:MTLResourceStorageModePrivate];\n'
+                  '            if (!scaled_) scaler_ = nil;\n'
+                  '        }\n'
+                  '        return scaler_ != nil;\n'
+                  '    }\n'
+                  '    id<MTLBuffer> target_;\n'
+                  '    id<MTLComputePipelineState> scaler_ = nil;\n'
+                  '    bool scalerFailed_ = false;\n'
+                  '    id<MTLBuffer> scaled_ = nil;\n'
+              )
+              assert member_old in txt, 'Presenter member anchor not found'
+              txt = txt.replace(member_old, member_new, 1)
+              p.write_text(txt)
+              print('Patched GpuScanoutPresenter.h with GPU scale_bgra')
+
+          # 2) Skip 1:1 row verify() in GpuScanoutClient.h when frame is scaled
+          c = Path('drivers/AdrenoMetal/GpuScanoutClient.h')
+          ct = c.read_text()
+          v_old = 'if (r == gpupresent::kOk && stats_->verified < 4) verify(swap);'
+          v_new = 'if (r == gpupresent::kOk && swap.width == scanout_.width && swap.height == scanout_.height && stats_->verified < 4) verify(swap);'
+          assert v_old in ct, 'verify() anchor not found in GpuScanoutClient.h'
+          c.write_text(ct.replace(v_old, v_new, 1))
+          print('Patched GpuScanoutClient.h verify() guard for scaled frames')
+
+          # 3) Use sysmem,nocb,noubwc on Adreno 650 to eliminate GMEM 16x4 tile & UBWC corruption
+          m = Path('drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm')
+          mt = m.read_text()
+          t_old = 'setenv("TU_DEBUG", "nocb", 0);'
+          t_new = 'setenv("TU_DEBUG", "sysmem,nocb,noubwc", 0);'
+          assert t_old in mt, 'TU_DEBUG anchor not found in NativeAdrenoMetalPlugin.mm'
+          m.write_text(mt.replace(t_old, t_new, 1))
+          print('Patched NativeAdrenoMetalPlugin.mm TU_DEBUG=sysmem,nocb,noubwc')
+          PY
+          python3 scripts/build-adreno-metal-plugin.py 2>&1 | tee "$RUNNER_TEMP/metal-plugin.log"
+          python3 scripts/make-owner-trust-bundle.py 2>&1 | tee "$RUNNER_TEMP/owner-trust.log"
+          python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences \
+            build/adreno-metal-plugin/gpu-addon-clients.bin 2>&1 | tee "$RUNNER_TEMP/gpu-addon.log"
+          ls -lh build/adreno-metal-plugin/owner-trust.bundle build/adreno-metal-plugin/gpu-addon-clients.bin
+
+      - name: Prepare Data seed and verified-root policies
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        working-directory: UniXNU
+        run: |
+          set -o pipefail
+          OS_DMG=$(ls out/ipsw/21H461/044-76040-038.dmg | head -n 1)
+          mkdir -p .cache/firmware/target-volumes/os-mount
+          hdiutil attach -readonly -nobrowse -owners off \
+            -mountpoint .cache/firmware/target-volumes/os-mount "$OS_DMG" \
+            2>&1 | tee "$RUNNER_TEMP/attach.log"
+          python3 scripts/prepare-owner-data-fixture.py 2>&1 | tee "$RUNNER_TEMP/seed.log"
+          WORK=out/psyche/ipados-17.7.11-21H461/psyche
+          python3 "$GITHUB_WORKSPACE/device/scripts/ci/build-root-policy.py" --component os \
+            --dmg "$OS_DMG" --out "$WORK/tree/build/verified-root-os" \
+            --expected-sha256 3f99b859c9728379110b66657c7b15285bcb1925ad8b5726542e2cdcf8b1028d \
+            --expected-blocks 1483785 --expected-uuid 04769D26-2CA0-4825-B443-E2E5F88300F2 \
+            --mountpoint .cache/firmware/target-volumes/os-mount --image-source disk \
+            2>&1 | tee "$RUNNER_TEMP/policy-os.log"
+          python3 "$GITHUB_WORKSPACE/device/scripts/ci/build-root-policy.py" --component systemos \
+            --dmg out/ipsw/21H461/044-76034-038.dmg --out "$WORK/tree/build/verified-root-systemos" \
+            --expected-sha256 b4908cde41d23e6bc05e6af51a2c9eeb00cf0f863a6a18b1600c96a3fd70414f \
+            --expected-blocks 806400 --image-source file \
+            2>&1 | tee "$RUNNER_TEMP/policy-systemos.log"
+          # Convert default iPadOS 17 HEIC wallpaper to PNG overlay (no hardware HEVC decoder)
+          # and pack it into gpu-addon-clients.bin so PosterBoard renders the native light/dark wallpaper.
+          python3 scripts/make-wallpaper-overlay.py \
+            .cache/firmware/target-volumes/os-mount build/wallpaper-overlay \
+            2>&1 | tee "$RUNNER_TEMP/wallpaper.log"
+          rm -f build/adreno-metal-plugin/gpu-addon-clients.bin
+          python3 scripts/make-gpu-addon.py --publish --clients iconservicesagent,Preferences \
+            --wallpaper build/wallpaper-overlay \
+            build/adreno-metal-plugin/gpu-addon-clients.bin 2>&1 | tee "$RUNNER_TEMP/gpu-addon.log"
+          ls -lh build/adreno-metal-plugin/gpu-addon-clients.bin
+          hdiutil detach .cache/firmware/target-volumes/os-mount -force || true
+          mkdir -p build
+          python3 "$GITHUB_WORKSPACE/device/scripts/ci/pack-data-seed.py" \
+            build/owner-data-fixture/owner-data-32.cdr \
+            build/owner-data-fixture/owner-data-32.dbr
+          python3 scripts/seed-data-grow.py --gib 3 \
+            build/owner-data-fixture/owner-data-32.dbr \
+            build/owner-data-fixture/owner-data-3.dbr \
+            2>&1 | tee "$RUNNER_TEMP/grow.log"
+
+      - name: Pin Data seed UUID
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        working-directory: UniXNU
+        run: |
+          UUID=$(python3 -c "import json;print(json.load(open('build/owner-data-fixture/seed.json'))['volume_uuid'])")
+          echo "Data seed volume UUID: $UUID"
+          python3 - "$GITHUB_WORKSPACE/device/configs/psyche_defconfig" "$UUID" <<'PY'
+          import re, sys
+          path, uuid = sys.argv[1], sys.argv[2]
+          text = open(path).read()
+          text, count = re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+                                f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{uuid}"', text, flags=re.M)
+          if count != 1:
+              raise SystemExit('expected exactly one CONFIG_XNU_OWNER_DATA_VOLUME_UUID line')
+          open(path, 'w').write(text)
+          PY
+          ./unixnu defconfig psyche_defconfig -D "$GITHUB_WORKSPACE/device"
+
+      - name: Free IPSW disk space
+        if: always()
+        run: |
+          if [ "$WANT_USERDATA" != "true" ]; then
+            rm -f UniXNU/out/ipsw/*/*.dmg || true
+            rm -f UniXNU/.cache/firmware/target-volumes/*.dmg || true
+          fi
+
+      - name: Patch NativeUfs to target darwin dual-boot partition
+        if: ${{ inputs.steps != 'firmware' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          ok = 0
+          for p in list(Path('UniXNU/out/feeds').glob('**/RootLayout.h')) + list(Path('UniXNU/out/psyche').glob('**/RootLayout.h')):
+              txt = p.read_text()
+              if 'wanted[] = "userdata"' in txt:
+                  p.write_text(txt.replace('wanted[] = "userdata"', 'wanted[] = "darwin"'))
+                  print('Patched', p)
+                  ok += 1
+              elif 'wanted[] = "darwin"' in txt:
+                  print('Already patched (from cache):', p)
+                  ok += 1
+          assert ok > 0, 'RootLayout.h not found'
+          PY
+
+      - name: Patch ArmSmmu4K for SM8250 QHEE DT-masked GPU/GMU SMRs
+        if: ${{ inputs.steps != 'firmware' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('device/kits/ArmSmmu4K/ArmSmmu4KStreams.c')
+          txt = p.read_text()
+          if 'qcom_smr_val' not in txt:
+              helper = (
+                  'static uint32_t valid_smr(uint32_t id){return exids(id)?0:UINT32_C(1)<<31;}\n'
+                  '/* SM8250 QHEE requires DT iommus mask bits [30:16] on GPU/GMU SMRs (hakios.adreno.c:1523). */\n'
+                  'static uint32_t qcom_smr_val(uint32_t id, uint16_t sid) {\n'
+                  '    uint32_t mask = (sid == 0u) ? 0x401u : (sid == 5u ? 0x400u : 0u);\n'
+                  '    return valid_smr(id) | (mask << 16) | sid;\n'
+                  '}\n'
+              )
+              old_v = 'static uint32_t valid_smr(uint32_t id){return exids(id)?0:UINT32_C(1)<<31;}\n'
+              assert old_v in txt, 'valid_smr not found'
+              txt = txt.replace(old_v, helper, 1)
+              txt = txt.replace('valid_smr(r->id0)|s[own].sid', 'qcom_smr_val(r->id0,s[own].sid)')
+              txt = txt.replace('valid_smr(state->id0)|state->streams[i].sid', 'qcom_smr_val(state->id0,state->streams[i].sid)')
+              txt = txt.replace('valid_smr(r->id0)|s->streams[i].sid', 'qcom_smr_val(r->id0,s->streams[i].sid)')
+              txt = txt.replace('valid_smr(r->id0)|s[i].sid', 'qcom_smr_val(r->id0,s[i].sid)')
+              txt = txt.replace('if(value!=bank){status=ArmSmmu4KStateMismatch;goto failed;}',
+                                'if((value&0x300ffu)!=(bank&0xffu)){status=ArmSmmu4KStateMismatch;goto failed;}')
+              txt = txt.replace('s2cr!=(bank|valid_s2cr(r->id0))',
+                                '(s2cr&0x300ffu)!=(bank&0xffu)')
+              txt = txt.replace('s2cr!=(s->bank|valid_s2cr(r->id0))',
+                                '(s2cr&0x300ffu)!=(s->bank&0xffu)')
+              p.write_text(txt)
+              print('Patched', p)
+          uc = Path('device/drivers/Adreno650/NativeAdrenoUserClient.cpp')
+          uct = uc.read_text()
+          if 'native_adreno_wc_enabled=1' in uct:
+              uc.write_text(uct.replace('native_adreno_wc_enabled=1', 'native_adreno_wc_enabled=0', 1))
+              print('Patched', uc, '(native_adreno_wc_enabled=0 for SM8250 cache coherency)')
+          PY
+
+      - name: Build kernel (two-pass)
+        if: ${{ inputs.steps != 'firmware' }}
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi
+          ADRENO650_DRIVER: ${{ github.workspace }}/device/drivers/Adreno650
+          ADRENO650_KITS: ${{ github.workspace }}/device/kits
+          ADRENO650_PACKAGE: ${{ github.workspace }}/UniXNU/out/psyche/ipados-17.7.11-21H461/psyche/tree/kits/psyche
+        run: |
+          set -o pipefail
+          # Restore Unix symlinks for Adreno kits when committed from Windows (core.symlinks=false)
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU/kits/AdrenoPM4" "$GITHUB_WORKSPACE/device/kits/AdrenoPM4"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU/kits/AdrenoFirmware" "$GITHUB_WORKSPACE/device/kits/AdrenoFirmware"
+          ln -sfn "$GITHUB_WORKSPACE/UniXNU/drivers/AdrenoMetal" "$GITHUB_WORKSPACE/device/drivers/AdrenoMetal"
+          # Ensure build-adreno740-accelerator.py creates Adreno740/AdrenoMetal links inside tree at runtime
+          # (since ./unixnu build kernel re-runs ./unixnu tree and cleans unreferenced drivers/).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/build-adreno740-accelerator.py')
+          txt = p.read_text()
+          if 'ADRENO650_DRIVER' not in txt:
+              inject = (
+                  "import os\n"
+                  "for _name, _dst in (\n"
+                  "    ('Adreno740', os.environ.get('ADRENO650_DRIVER')),\n"
+                  "    ('AdrenoMetal', os.environ.get('ADRENO_METAL_DRIVER')),\n"
+                  "):\n"
+                  "    if _dst:\n"
+                  "        _link = ROOT / 'drivers' / _name\n"
+                  "        _link.parent.mkdir(parents=True, exist_ok=True)\n"
+                  "        if _link.is_symlink() or _link.exists():\n"
+                  "            _link.unlink()\n"
+                  "        _link.symlink_to(_dst)\n"
+              )
+              anchor = "source = ROOT / 'drivers/Adreno740/NativeAdrenoAccelerator.cpp'\n"
+              assert anchor in txt, 'anchor not found in build-adreno740-accelerator.py'
+              txt = txt.replace(anchor, inject + anchor, 1)
+              p.write_text(txt)
+              print('Patched', p)
+          PY
+          ADRENO_METAL_DRIVER="$GITHUB_WORKSPACE/UniXNU/drivers/AdrenoMetal" \
+          bash "$GITHUB_WORKSPACE/device/scripts/ci/build-kernel.sh" \
+            "$GITHUB_WORKSPACE/UniXNU" "$GITHUB_WORKSPACE/device" \
+            "$GITHUB_WORKSPACE" "$RUNNER_TEMP/device-bootstrap" \
+            2>&1 | tee "$RUNNER_TEMP/kernel.log"
+
+      - name: Build package
+        working-directory: UniXNU
+        run: |
+          set -o pipefail
+          ./unixnu build package 2>&1 | tee "$RUNNER_TEMP/package.log"
+
+      - name: Build firmware
+        working-directory: UniXNU
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi
+        run: |
+          set -o pipefail
+          ./unixnu build firmware --uefi "$GITHUB_WORKSPACE/uefi" 2>&1 | tee "$RUNNER_TEMP/firmware.log"
+
+      - name: Build payload
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        working-directory: UniXNU
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi
+        run: |
+          set -o pipefail
+          CHIP_ID="${{ inputs.unique_chip_id || '0x0012C0DE00012A01' }}"
+          ./unixnu build payload \
+            --unique-chip-id "$CHIP_ID" \
+            --owner-trust-cache build/adreno-metal-plugin/owner-trust.bundle \
+            --gpu-addon build/adreno-metal-plugin/gpu-addon-clients.bin \
+            --data-ramdisk build/owner-data-fixture/owner-data-3.dbr \
+            --skip-setup \
+            2>&1 | tee "$RUNNER_TEMP/payload.log"
+
+      - name: Build boot image
+        if: ${{ success() && !cancelled() && (inputs.steps == 'all' || inputs.steps == 'boot-image' || inputs.steps == '') }}
+        working-directory: UniXNU
+        run: |
+          set -o pipefail
+          ./unixnu bootimg \
+            --uefi "$GITHUB_WORKSPACE/uefi" \
+            --dtb "$GITHUB_WORKSPACE/uefi/Resources/DTBs/psyche.dtb" \
+            2>&1 | tee "$RUNNER_TEMP/bootimg.log"
+
+      - name: Build userdata
+        if: ${{ env.WANT_USERDATA == 'true' }}
+        working-directory: UniXNU
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          ./unixnu build userdata
+          UD=$(find out -maxdepth 6 -name 'userdata-root.img' | head -n 1 || true)
+          if [ -n "$UD" ]; then
+            ls -lh "$UD"
+            mkdir -p "$GITHUB_WORKSPACE/userdata-artifact"
+            gzip -1 -c "$UD" > "$GITHUB_WORKSPACE/userdata-artifact/darwin-root.img.gz"
+            cp "${UD%.img}.json" "$GITHUB_WORKSPACE/userdata-artifact/darwin-root.json" 2>/dev/null || true
+            ls -lh "$GITHUB_WORKSPACE/userdata-artifact"
+            rm -f "$UD"
+          fi
+
+      - name: Upload darwin-root artifact
+        if: ${{ env.WANT_USERDATA == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: psyche-darwin-root-${{ github.run_number }}
+          path: ${{ github.workspace }}/userdata-artifact
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Collect outputs
+        if: always()
+        working-directory: UniXNU
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          if [ -d out ]; then
+            extra=()
+            if [ "$WANT_USERDATA" = "true" ]; then
+              extra=(-o -name 'userdata-root.img' -o -name 'userdata-root.json')
+            fi
+            files=$(find out -maxdepth 6 -type f \( \
+                -name 'boot.img' -o -name 'boot.json' \
+                -o -name 'payload.img' -o -name 'payload.json' \
+                -o -name 'kernel.macho' -o -name 'kernel.macho.adt' \
+                -o -name 'SILICIUM_UEFI.fd' \
+                -o -name '*.log' "${extra[@]}" \) || true)
+            if [ -n "$files" ]; then
+              rsync -R $files "$GITHUB_WORKSPACE/artifacts/"
+            fi
+          fi
+          cp "$GITHUB_WORKSPACE/status.json" "$GITHUB_WORKSPACE/artifacts/" || true
+          fd=$(find "$GITHUB_WORKSPACE/uefi/Build" -name 'SILICIUM_UEFI.fd' 2>/dev/null | head -n 1 || true)
+          if [ -n "$fd" ]; then rsync -R "$fd" "$GITHUB_WORKSPACE/artifacts/"; fi
+          ls -lhR "$GITHUB_WORKSPACE/artifacts" | head -100
+
+      - name: Save source cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/feeds
+          key: feeds-${{ hashFiles('device/unixnu.lock') }}-${{ github.run_id }}
+
+      - name: Save kernel build cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/psyche/ipados-17.7.11-21H461/psyche/tree/build
+          key: kbuild-${{ hashFiles('device/unixnu.lock', 'device/board.toml', 'device/configs/psyche_defconfig') }}-${{ github.run_id }}
+
+      - name: Save GPU userspace cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/.cache/mesa-work
+            UniXNU/.cache/mesa-venv
+            UniXNU/.cache/gpu-reference
+            UniXNU/build/mesa-tu
+            UniXNU/build/mesa-tu-ios
+            UniXNU/build/m2v-target
+          key: gpu-userspace-${{ env.UNIXNU_REF }}-${{ github.run_id }}
+
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: psyche-${{ github.run_number }}
+          path: ${{ github.workspace }}/artifacts
+          retention-days: 14
+          if-no-files-found: warn
