@@ -22,10 +22,6 @@ on:
         type: string
         default: "0x0012C0DE00012A01"
 
-concurrency:
-  group: build-psyche-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
   UNIXNU_REPO: FFT-infra/UniXNU
   UNIXNU_REF: 476ada3f2dc7d764e57ef9bac014f14342c30360
