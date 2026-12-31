@@ -1,0 +1,33 @@
+name: Probe build-psyche workflow shape
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        type: choice
+        options: [all, kernel]
+        default: all
+      userdata:
+        type: boolean
+        default: false
+      unique_chip_id:
+        type: string
+        default: "0x0012C0DE00012A01"
+
+concurrency:
+  group: probe-shape-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WANT_USERDATA: ${{ inputs.userdata && 'true' || 'false' }}
+
+jobs:
+  mirror-full-shape:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: one
+        run: echo one
+      - name: two
+        if: ${{ !(inputs.steps == 'kernel' || inputs.steps == 'firmware') }}
+        run: echo two ${{ inputs.unique_chip_id }} $WANT_USERDATA
