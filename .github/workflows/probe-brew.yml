@@ -1,0 +1,29 @@
+name: Probe intel homebrew bottles
+
+on:
+  workflow_dispatch:
+
+jobs:
+  brew-info:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: info
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=0
+          brew --version
+          for f in llvm lld mtools dtc glslang shaderc spirv-tools ninja bison vulkan-headers; do
+            echo "=== $f"
+            brew info --json=v2 "$f" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+for fm in d['formulae']:
+    tag=fm.get('bottle',{}).get('stable',{}).get('files',{})
+    print(fm['name'], fm['versions']['stable'], 'bottles:', sorted(tag.keys())[:20], 'installed:', [i['version'] for i in fm.get('installed',[])])
+" 2>&1 | head -5
+          done
+          echo "=== rustup"
+          command -v rustup || true
+          rustup show 2>&1 | head -20
+          echo "=== running brew processes ==="
+          ps aux | grep -E "brew|rustup|curl|clang|make" | grep -v grep | head -20 || true
