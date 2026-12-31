@@ -37,7 +37,7 @@ env:
 
 jobs:
   build-psyche:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
       - name: Checkout UniXNU-psyche
