@@ -27,10 +27,17 @@ env:
   UNIXNU_REF: 476ada3f2dc7d764e57ef9bac014f14342c30360
   UEFI_REPO: FFT-infra/uefi-alioth
   UEFI_REF: main
+  # Pinned: the pipa branch tip of xVanTuring/ArmCpu used for 8-core E/P Edge SMP.
+  ARMCPU_REF: a9c4585dbb1b75b8594dd0ae54962cc59969d98f
   DEVICE_NAME: psyche
   DEFCONFIG: psyche_defconfig
   WANT_USERDATA: ${{ inputs.userdata && 'true' || 'false' }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
 
+# No workflow-level concurrency lock on purpose: the public macos-26 (arm64) runner
+# pool is often starved (queued jobs never get a runner and are cancelled after
+# 15 minutes). Freshly dispatched runs grab freed slots, so retries dispatch new
+# runs instead of relying on queue order.
 jobs:
   build-psyche:
     runs-on: macos-26
@@ -127,9 +134,11 @@ jobs:
 
       - name: Use SM8250-AC ArmCpu (pipa branch) for 8-core E/P Edge SMP
         run: |
-          git clone --depth 1 --branch pipa https://github.com/xVanTuring/ArmCpu.git "$RUNNER_TEMP/ArmCpu-pipa"
+          git init -q "$RUNNER_TEMP/ArmCpu-pipa"
+          git -C "$RUNNER_TEMP/ArmCpu-pipa" fetch -q --depth 1 https://github.com/xVanTuring/ArmCpu.git "$ARMCPU_REF"
+          git -C "$RUNNER_TEMP/ArmCpu-pipa" checkout -q FETCH_HEAD
           cp "$RUNNER_TEMP/ArmCpu-pipa/ArmCpu.cpp" UniXNU/drivers/ArmCpu/ArmCpu.cpp
-          echo "Installed xVanTuring/ArmCpu@pipa ArmCpu.cpp (auto SM8250 SPI IPI + E/P Edge scheduler)"
+          echo "Installed xVanTuring/ArmCpu@pipa $ARMCPU_REF ArmCpu.cpp (auto SM8250 SPI IPI + E/P Edge scheduler)"
 
       - name: Assemble build tree
         working-directory: UniXNU
@@ -263,7 +272,8 @@ jobs:
           c = Path('scripts/check-turnip-darwin-host.py')
           ct = c.read_text()
           marker = "env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(shim), MESA_LOG='')"
-          if marker in ct and 'BUILD_ONLY_STOP' not in ct:
+          if 'BUILD_ONLY_STOP' not in ct:
+              assert marker in ct, 'check-turnip-darwin-host.py marker not found; update the patch'
               c.write_text(ct.replace(marker, "raise SystemExit(0)  # BUILD_ONLY_STOP\n" + marker, 1))
               print('Patched check-turnip-darwin-host.py to stop after building plugin_smoke')
           PY
@@ -492,23 +502,27 @@ jobs:
               old_v = 'static uint32_t valid_smr(uint32_t id){return exids(id)?0:UINT32_C(1)<<31;}\n'
               assert old_v in txt, 'valid_smr not found'
               txt = txt.replace(old_v, helper, 1)
-              txt = txt.replace('valid_smr(r->id0)|s[own].sid', 'qcom_smr_val(r->id0,s[own].sid)')
-              txt = txt.replace('valid_smr(state->id0)|state->streams[i].sid', 'qcom_smr_val(state->id0,state->streams[i].sid)')
-              txt = txt.replace('valid_smr(r->id0)|s->streams[i].sid', 'qcom_smr_val(r->id0,s->streams[i].sid)')
-              txt = txt.replace('valid_smr(r->id0)|s[i].sid', 'qcom_smr_val(r->id0,s[i].sid)')
-              txt = txt.replace('if(value!=bank){status=ArmSmmu4KStateMismatch;goto failed;}',
-                                'if((value&0x300ffu)!=(bank&0xffu)){status=ArmSmmu4KStateMismatch;goto failed;}')
-              txt = txt.replace('s2cr!=(bank|valid_s2cr(r->id0))',
-                                '(s2cr&0x300ffu)!=(bank&0xffu)')
-              txt = txt.replace('s2cr!=(s->bank|valid_s2cr(r->id0))',
-                                '(s2cr&0x300ffu)!=(s->bank&0xffu)')
+              for old, new in (
+                  ('valid_smr(r->id0)|s[own].sid', 'qcom_smr_val(r->id0,s[own].sid)'),
+                  ('valid_smr(state->id0)|state->streams[i].sid', 'qcom_smr_val(state->id0,state->streams[i].sid)'),
+                  ('valid_smr(r->id0)|s->streams[i].sid', 'qcom_smr_val(r->id0,s->streams[i].sid)'),
+                  ('valid_smr(r->id0)|s[i].sid', 'qcom_smr_val(r->id0,s[i].sid)'),
+                  ('if(value!=bank){status=ArmSmmu4KStateMismatch;goto failed;}',
+                   'if((value&0x300ffu)!=(bank&0xffu)){status=ArmSmmu4KStateMismatch;goto failed;}'),
+                  ('s2cr!=(bank|valid_s2cr(r->id0))', '(s2cr&0x300ffu)!=(bank&0xffu)'),
+                  ('s2cr!=(s->bank|valid_s2cr(r->id0))', '(s2cr&0x300ffu)!=(s->bank&0xffu)'),
+              ):
+                  assert old in txt, 'ArmSmmu4KStreams.c anchor missing: ' + old
+                  txt = txt.replace(old, new)
               p.write_text(txt)
               print('Patched', p)
+          assert 'qcom_smr_val(r->id0' in txt, 'ArmSmmu4K patch did not apply'
           uc = Path('device/drivers/Adreno650/NativeAdrenoUserClient.cpp')
           uct = uc.read_text()
           if 'native_adreno_wc_enabled=1' in uct:
               uc.write_text(uct.replace('native_adreno_wc_enabled=1', 'native_adreno_wc_enabled=0', 1))
               print('Patched', uc, '(native_adreno_wc_enabled=0 for SM8250 cache coherency)')
+          assert 'native_adreno_wc_enabled=0' in uc.read_text(), 'native_adreno_wc_enabled=0 not applied'
           PY
 
       - name: Build kernel (two-pass)
@@ -657,7 +671,7 @@ jobs:
           key: feeds-${{ hashFiles('device/unixnu.lock') }}-${{ github.run_id }}
 
       - name: Save kernel build cache
-        if: always()
+        if: success()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -665,7 +679,7 @@ jobs:
           key: kbuild-${{ hashFiles('device/unixnu.lock', 'device/board.toml', 'device/configs/psyche_defconfig') }}-${{ github.run_id }}
 
       - name: Save GPU userspace cache
-        if: always()
+        if: success()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

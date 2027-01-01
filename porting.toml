@@ -31,9 +31,9 @@ status = "implemented"
 components = ["ArmCpu"]
 findings = [
   "4x Cortex-A55 (E cluster) + 4x Cortex-A77 (P cluster), EPSS cpufreq enabled via sheng-cpufreq=3.",
-  "SMP boot args kept disabled for initial bring-up; enable sheng-smp=1 + armcpu-spi-ipi=1 + armcpu-self-ipi=1 after console verification.",
+  "8-core SMP enabled in board.toml (sheng-smp=1, armcpu-spi-ipi=1, armcpu-self-ipi=1) with xVanTuring/ArmCpu@pipa pinned at a9c4585 (E/P Edge scheduler).",
 ]
-next_action = "Verify single-core boot to desktop via USB CDC-ACM console before enabling SMP."
+next_action = "Verify 8-core SMP boot to desktop via USB CDC-ACM console on hardware."
 
 [subsystems.storage]
 status = "implemented"
@@ -64,12 +64,14 @@ findings = [
 next_action = "Capture first SPI chip ID (0xA6 0x20000000) and FIFO event packets on real Xiaomi 12X."
 
 [subsystems.gpu]
-status = "planned"
-components = []
+status = "implemented"
+components = ["Adreno650", "AdrenoMetal"]
 findings = [
-  "Adreno 650 (SM8250-AC) driver recipe (scripts/build-adreno650.py) and kits/pipa/A650Gmu.c included; pipa-gpu disabled for initial GOP bring-up.",
+  "Adreno 650 kernel driver built via scripts/build-adreno650.py + build-adreno740-accelerator.py (AGXAccelerator); enabled with pipa-gpu=12 and pipa-gpu-pool=256.",
+  "Userspace stack built in CI: Mesa Turnip host/iOS dylibs, metal2vulkan bridge and AdrenoMetal plugin (with scale_bgra 1125x2436 -> 1080x2400 scanout scaling).",
+  "Runtime stability workarounds: TU_DEBUG=sysmem,nocb,noubwc, native_adreno_wc_enabled=0, 2-client GPU allow-list, ArmSmmu4K QHEE SMR checks relaxed to mask 0x300ff.",
 ]
-next_action = "Enable pipa-gpu after GOP desktop and USB debug console are stable."
+next_action = "Verify GPU compositing, SpringBoard rendering and stability on hardware."
 
 [subsystems.diagnostics]
 status = "implemented"

@@ -60,7 +60,8 @@ UniXNU 编译 XNU 4K 内核与 Mach-O 归档需要 **macOS（Xcode + iOS 17 SDK�
 
 1. 将本目录推送到你自己的 GitHub 仓库（确保包含 `.github/workflows/build-psyche.yml`）。
 2. 在 GitHub 仓库页面打开 **Actions → Build UniXNU for Xiaomi 12X (psyche) → Run workflow**。
-3. 构建完成后在 Artifacts 中下载 `unixnu-psyche-boot-img`（包含 `boot.img`）。
+3. 构建完成后在 Artifacts 中下载 `psyche-<run_number>`（约 270 MB，包含 `boot.img`、`payload.img`、`kernel.macho`、`SILICIUM_UEFI.fd`、`status.json` 与日志）。
+4. runner 说明：workflow 用 GitHub 公共 `macos-26`（arm64 / Apple Silicon）runner；公共 arm64 机器池经常排队，若 job 一直 `queued` 可重新触发 Run workflow（新派发的 run 更容易抢到空闲机器）。不要改用 `macos-26-intel`——Intel macOS 26 的 Homebrew 已无 `llvm` 等预编译包，会退化成数小时的源码编译。有缓存时全流程约 18 分钟，首次冷构建约 1 小时。
 
 ### 方式 B：本地 macOS / Linux 构建
 
@@ -116,8 +117,8 @@ chmod +x scripts/build-local.sh uefi/apply.sh scripts/setup-ufs-dualboot.sh
 
 ---
 
-## 5. 后续实机调优检查项
+## 5. 实机验证项（bootloader 解锁后）
 
 1. **提取本机 XBL DXE（可选）**：若 `uefi-alioth` 参考版 `ButtonsDxe` / `PmicDxe` 在小米 12X 上按键无响应，可从小米 12X 本机 `xbl_a` / `xbl_b` 提取对应 `.efi` / `.depex` 放入 `uefi/Binaries/psyche/`，`uefi/apply.sh` 会自动覆盖。
 2. **ST FTS 触控实机联调**：通过 USB CDC-ACM 串口查看 `StFtsProtocol` 读取的芯片 ID（`0xA6 0x20000000`）与 FIFO 事件包；如需调试，可先在 `board.toml` 临时注释 `native-touch=1` 确认桌面稳定后再启用。
-3. **开启多核 SMP 与 Adreno 650 GPU**：单核 GOP 桌面与 UFS 根挂载稳定后，再在 `board.toml` 中依次取消注释 `armcpu-spi-ipi=1`、`armcpu-self-ipi=1`、`sheng-smp=1` 以及 `pipa-gpu`。
+3. **SMP / GPU / 电源当前配置**：`board.toml` 已启用 8 核 SMP（`sheng-smp=1`、`armcpu-spi-ipi=1`、`armcpu-self-ipi=1`，`xVanTuring/ArmCpu@pipa` 固定在 `a9c4585`）、`pipa-gpu=12`、EPSS 调频（`sheng-cpufreq=3`）、`pipa-buttons=1`、`pipa-battery=2`。真机首次启动后按 `porting.toml` 各项 `next_action` 验证；若 GPU 不稳定，可先把 `pipa-gpu` 调到较低模式回退排查。
